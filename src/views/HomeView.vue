@@ -86,7 +86,8 @@ import {
   Code,
   Globe,
   Feather,
-  Search
+  Search,
+  Send
 } from 'lucide-vue-next'
 
 // 搜索关键字
@@ -169,6 +170,14 @@ const allTools = [
     category: 'media',
     categoryLabel: '创作',
     desc: '一键生成极具中国传统美学底蕴的诗词精美卡片。'
+  },
+  {
+    path: '/lan-transfer',
+    iconComponent: Send,
+    title: '局域网文件传输',
+    category: 'media',
+    categoryLabel: '传输',
+    desc: '同 Wi-Fi 设备自动发现与扫码配对，WebRTC 内网点对点直传文件。'
   }
 ]
 

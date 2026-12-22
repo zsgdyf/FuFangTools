@@ -76,7 +76,8 @@ const toolTitleMap = {
   '/qrcode': '二维码生成',
   '/base64': 'Base64 转换',
   '/web-preview': '网页内容预览',
-  '/poetry-card': '古诗词卡片'
+  '/poetry-card': '古诗词卡片',
+  '/lan-transfer': '局域网文件传输'
 }
 
 const currentToolTitle = computed(() => {

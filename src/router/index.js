@@ -62,6 +62,12 @@ const routes = [
     name: 'funProblems',
     component: () => import('../views/FunProblemsView.vue'),
     meta: { title: '趣味题解与图示 - 浮方工具箱' }
+  },
+  {
+    path: '/lan-transfer',
+    name: 'lanTransfer',
+    component: () => import('../views/LanTransferView.vue'),
+    meta: { title: '局域网文件传输 - 浮方工具箱' }
   }
 ]
 

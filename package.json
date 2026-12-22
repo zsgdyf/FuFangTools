@@ -7,7 +7,9 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "start": "node server/server.js"
+    "start": "node server/server.js",
+    "dev:signal": "npx wrangler dev -c workers/lan-signaling/wrangler.jsonc --port 8787",
+    "deploy:signal": "npx wrangler deploy -c workers/lan-signaling/wrangler.jsonc"
   },
   "pkg": {
     "targets": [
