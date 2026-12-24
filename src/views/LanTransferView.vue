@@ -55,11 +55,20 @@
             <div class="room-pill">
               <Wifi v-if="roomInfo.mode === 'auto'" :size="15" />
               <Hash v-else :size="15" />
-              <span v-if="roomInfo.mode === 'auto'">局域网自动发现</span>
+              <span v-if="roomInfo.mode === 'auto'">
+                局域网自动发现
+                <span v-if="roomInfo.tag" class="room-tag-chip" title="同局域网设备应显示相同的网段指纹；若两台设备指纹不同，请改用 4 位房间码或扫码进房">
+                  #{{ roomInfo.tag }}
+                </span>
+              </span>
               <span v-else>
                 房间码 <strong class="room-code-highlight">{{ roomInfo.code }}</strong>
               </span>
             </div>
+
+            <span v-if="roomInfo.mode === 'auto' && autoNetBadgeText" class="net-mode-badge">
+              {{ autoNetBadgeText }}
+            </span>
 
             <button
               v-if="roomInfo.mode === 'code'"
@@ -265,7 +274,17 @@
             <Radio :size="17" />
             <span>同房间在线设备</span>
           </h2>
-          <span class="section-count">{{ peers.length }} 台在线</span>
+          <div class="section-header-right">
+            <button
+              class="mini-icon-btn"
+              @click="refreshPeers"
+              title="重新探测局域网出口并刷新在线设备"
+            >
+              <RefreshCw :size="12" />
+              <span>刷新</span>
+            </button>
+            <span class="section-count">{{ peers.length }} 台在线</span>
+          </div>
         </div>
 
         <div v-if="peers.length > 0" class="peer-grid">
@@ -503,7 +522,7 @@ const editingNameText = ref('')
 // 信令与房间状态
 const signalState = ref('connecting')
 const signalMessage = ref('正在连接信令房间...')
-const roomInfo = ref({ mode: 'auto', code: null, ipFamily: 'ipv4' })
+const roomInfo = ref({ mode: 'auto', code: null, tag: '', ipFamily: 'ipv4' })
 const roomCodeInput = ref('')
 const showQrPanel = ref(false)
 const roomQrHtml = ref('')
@@ -527,6 +546,15 @@ const showHelpGuide = ref(false)
 const toastMessage = ref('')
 let toastTimer = null
 let client = null
+
+/** 自动发现网络模式标签 */
+const autoNetBadgeText = computed(() => {
+  if (signalState.value !== 'connected') return ''
+  if (roomInfo.value.ipFamily === 'ipv4-stun') return 'IPv4 统一识别'
+  if (roomInfo.value.ipFamily === 'ipv4') return 'IPv4 识别'
+  if (roomInfo.value.ipFamily === 'ipv6') return 'IPv6 /64 识别'
+  return ''
+})
 
 /** 信令连接状态文案 */
 const signalStateLabel = computed(() => {
@@ -677,6 +705,12 @@ function createRandomRoom () {
 function switchToAutoRoom () {
   connectRoom(null)
   showToast('已切换回局域网自动发现模式')
+}
+
+/** 重新探测局域网出口并刷新在线设备 */
+function refreshPeers () {
+  client?.refreshDiscovery()
+  showToast('正在刷新同局域网设备列表...')
 }
 
 /** 展开/收起扫码进房二维码（若当前为自动发现模式，则自动新建 4 位房间确保扫码直达） */

@@ -75,6 +75,7 @@ export async function onRequest (context) {
   } else {
     forwardHeaders.delete('X-Room-Code')
   }
+  forwardHeaders.set('X-Room-Tag', roomInfo.roomTag || '')
   forwardHeaders.set('X-Ip-Family', roomInfo.ipFamily)
 
   const forwardRequest = new Request(request, {

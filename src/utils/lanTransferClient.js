@@ -141,14 +141,109 @@ export function generateRoomCode () {
   return String(num)
 }
 
+/** STUN 公网 IPv4 探测超时时间（毫秒）：通常 50–150ms 即返回，超时自动回退 */
+const STUN_PROBE_TIMEOUT_MS = 1500
+/** 严格 IPv4 正则 */
+const IPV4_REGEX = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/
+
+/**
+ * 校验是否为可路由的公网 IPv4 地址
+ *
+ * @param {string} rawIp
+ * @returns {boolean}
+ */
+function isPublicIpv4 (rawIp) {
+  if (typeof rawIp !== 'string') return false
+  const ip = rawIp.trim()
+  const match = IPV4_REGEX.exec(ip)
+  if (!match) return false
+
+  const [a, b, c, d] = [Number(match[1]), Number(match[2]), Number(match[3]), Number(match[4])]
+  if ([a, b, c, d].some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false
+  if (a === 0 || a === 10 || a === 127) return false
+  if (a === 169 && b === 254) return false
+  if (a === 172 && b >= 16 && b <= 31) return false
+  if (a === 192 && b === 168) return false
+  if (a >= 224) return false
+  return true
+}
+
+/**
+ * 通过 Cloudflare 免费 STUN 快速探测本机路由器的公网 IPv4 出口地址
+ * 作用：解决浏览器 Happy Eyeballs 在 IPv4 / IPv6 双栈间随机选路，或单端开启 HTTP 代理导致
+ * 同局域网设备被分到不同自动发现房间的问题。
+ *
+ * @param {number} timeoutMs - 最大等待时间
+ * @returns {Promise<string | null>} 探测到的公网 IPv4，失败或纯 IPv6 环境返回 null
+ */
+export function probePublicIpv4 (timeoutMs = STUN_PROBE_TIMEOUT_MS) {
+  if (typeof RTCPeerConnection === 'undefined') {
+    return Promise.resolve(null)
+  }
+
+  return new Promise((resolve) => {
+    let settled = false
+    let pc = null
+    let timer = null
+
+    const finish = (ip) => {
+      if (settled) return
+      settled = true
+      if (timer) {
+        clearTimeout(timer)
+        timer = null
+      }
+      if (pc) {
+        try {
+          pc.onicecandidate = null
+          pc.onicegatheringstatechange = null
+          pc.close()
+        } catch {
+          // 忽略关闭异常
+        }
+        pc = null
+      }
+      resolve(ip)
+    }
+
+    timer = setTimeout(() => finish(null), timeoutMs)
+
+    try {
+      pc = new RTCPeerConnection(RTC_CONFIG)
+      pc.createDataChannel('lan-probe')
+
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) {
+          finish(null)
+          return
+        }
+        const candStr = event.candidate.candidate || ''
+        if (!/\btyp\s+srflx\b/i.test(candStr)) return
+
+        const parts = candStr.split(/\s+/)
+        const candidateIp = event.candidate.address || parts[4] || ''
+        if (isPublicIpv4(candidateIp)) {
+          finish(candidateIp.trim())
+        }
+      }
+
+      pc.createOffer()
+        .then(offer => pc && pc.setLocalDescription(offer))
+        .catch(() => finish(null))
+    } catch {
+      finish(null)
+    }
+  })
+}
+
 /**
  * 计算信令 WebSocket 接入地址
  * 优先级：显式环境变量 > 阿里云域名兜底至主 Cloudflare 域名 > 默认同源 /api/lan-signal
  *
- * @param {{ roomCode?: string | null, name: string, deviceType: string }} options
+ * @param {{ roomCode?: string | null, lanIp?: string | null, name: string, deviceType: string }} options
  * @returns {string}
  */
-export function buildSignalingUrl ({ roomCode, name, deviceType }) {
+export function buildSignalingUrl ({ roomCode, lanIp, name, deviceType }) {
   const envUrl = (import.meta.env.VITE_LAN_SIGNAL_URL || '').trim()
   let baseUrl
 
@@ -165,6 +260,8 @@ export function buildSignalingUrl ({ roomCode, name, deviceType }) {
   const url = new URL(baseUrl)
   if (roomCode) {
     url.searchParams.set('room', roomCode.toUpperCase())
+  } else if (lanIp && isPublicIpv4(lanIp)) {
+    url.searchParams.set('lanIp', lanIp)
   }
   if (name) {
     url.searchParams.set('name', name)
@@ -241,11 +338,57 @@ export class LanTransferClient {
 
     this.profile = detectDeviceProfile()
     this.selfPeer = null
-    this.roomInfo = { mode: 'auto', code: null, ipFamily: 'ipv4' }
+    this.roomInfo = { mode: 'auto', code: null, tag: '', ipFamily: 'ipv4' }
     this.desiredRoomCode = null
+    this.probedLanIp = null
+    this.connectSeq = 0
 
     /** 当前活跃的点对点传输会话（发送或接收） */
     this.session = null
+
+    // 监听移动端切回前台与网络恢复事件，第一时间刷新在线设备列表或恢复信令连接
+    this.handleVisibilityChange = () => {
+      if (this.destroyed || document.visibilityState !== 'visible') return
+      this.ensureConnectionAlive()
+    }
+    this.handleOnline = () => {
+      if (this.destroyed) return
+      this.ensureConnectionAlive()
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleOnline)
+    }
+  }
+
+  /**
+   * 切回前台或网络恢复时检查信令连接状态，断开则立即重连，在线则主动拉取最新设备列表
+   */
+  ensureConnectionAlive () {
+    if (this.destroyed || this.manualDisconnect) return
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      this.connect(this.desiredRoomCode)
+      return
+    }
+    try {
+      this.ws.send('ping')
+      this.sendSignaling({ type: 'sync-peers' })
+    } catch {
+      this.connect(this.desiredRoomCode)
+    }
+  }
+
+  /**
+   * 手动重新探测局域网出口并刷新在线设备（例如切换 Wi-Fi 或关闭代理后）
+   */
+  refreshDiscovery () {
+    if (this.session && !this.session.finished) {
+      this.sendSignaling({ type: 'sync-peers' })
+      return
+    }
+    this.connect(this.desiredRoomCode)
   }
 
   /**
@@ -260,14 +403,28 @@ export class LanTransferClient {
 
   /**
    * 连接到指定房间（传 null 或空字符串表示自动发现房间）
+   * 自动模式下会先通过 STUN 快速探测路由器公网 IPv4，确保双栈设备统一进入同一房间
    *
    * @param {string | null} roomCode - 4 位房间码或 null
    */
-  connect (roomCode = null) {
+  async connect (roomCode = null) {
     this.destroyed = false
     this.desiredRoomCode = roomCode ? roomCode.trim().toUpperCase() : null
     this.reconnectAttempts = 0
+    this.connectSeq += 1
+    const currentSeq = this.connectSeq
+
     this.closeSocket(true)
+
+    if (!this.desiredRoomCode) {
+      this.emit('signalStateChange', { state: 'connecting', message: '正在探测局域网出口...' })
+      const probedIp = await probePublicIpv4()
+      if (this.destroyed || currentSeq !== this.connectSeq) return
+      this.probedLanIp = probedIp
+    } else {
+      this.probedLanIp = null
+    }
+
     this.openSocket()
   }
 
@@ -281,6 +438,7 @@ export class LanTransferClient {
 
     const wsUrl = buildSignalingUrl({
       roomCode: this.desiredRoomCode,
+      lanIp: this.probedLanIp,
       name: this.profile.name,
       deviceType: this.profile.deviceType
     })
@@ -371,8 +529,15 @@ export class LanTransferClient {
     }
     const delay = Math.min(10000, 1500 * Math.pow(1.6, this.reconnectAttempts))
     this.reconnectAttempts += 1
-    this.reconnectTimer = setTimeout(() => {
+    this.reconnectTimer = setTimeout(async () => {
       this.reconnectTimer = null
+      if (this.destroyed || this.manualDisconnect) return
+      const currentSeq = this.connectSeq
+      if (!this.desiredRoomCode) {
+        const probedIp = await probePublicIpv4()
+        if (this.destroyed || this.manualDisconnect || currentSeq !== this.connectSeq) return
+        this.probedLanIp = probedIp
+      }
       this.openSocket()
     }, delay)
   }
@@ -1412,6 +1577,13 @@ export class LanTransferClient {
    */
   destroy () {
     this.destroyed = true
+    this.connectSeq += 1
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange)
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleOnline)
+    }
     if (this.session && !this.session.finished) {
       this.cancelCurrentTransfer()
     }

@@ -175,6 +175,7 @@ export class LanTransferRoom extends DurableObject {
     const deviceType = sanitizeDeviceType(url.searchParams.get('deviceType'))
     const roomMode = request.headers.get('X-Room-Mode') === 'code' ? 'code' : 'auto'
     const roomCode = request.headers.get('X-Room-Code') || null
+    const roomTag = request.headers.get('X-Room-Tag') || roomCode || ''
     const ipFamily = request.headers.get('X-Ip-Family') || 'ipv4'
 
     const webSocketPair = new WebSocketPair()
@@ -200,6 +201,7 @@ export class LanTransferRoom extends DurableObject {
       room: {
         mode: roomMode,
         code: roomCode,
+        tag: roomTag,
         ipFamily
       },
       peers
@@ -386,6 +388,7 @@ export default {
       } else {
         forwardHeaders.delete('X-Room-Code')
       }
+      forwardHeaders.set('X-Room-Tag', roomInfo.roomTag || '')
       forwardHeaders.set('X-Ip-Family', roomInfo.ipFamily)
 
       const forwardRequest = new Request(request, {

@@ -18,6 +18,9 @@
 
 ## 📈 里程碑与功能演进
 
+*   **2026-12-24**: 🔧 **局域网文件传输自动发现优化（STUN 公网 IPv4 双栈收敛）**
+    *   **根治双栈自动发现分裂**：前端在自动发现建连前复用 Cloudflare 免费 STUN 快速探测路由器公网 IPv4，服务端严格校验后与直连 IPv4 共享同一哈希房间，彻底解决 IPv4/IPv6 双栈 Happy Eyeballs 随机选路或单端 HTTP 代理导致的同网设备互不可见问题。
+    *   **移动端前台恢复与网段指纹可视化**：新增切回前台/网络恢复自动重连与同步，并在界面展示 4 位无敏网段指纹、识别方式标签及一键「刷新」按钮。
 *   **2026-12-22**: 📡 **新增模块：局域网文件传输（WebRTC 端到端直传 + Cloudflare DO 轻量信令）**
     *   **内网高速直传**：基于前端 WebRTC `RTCDataChannel`（仅配 Cloudflare 免费 STUN，不接入 TURN），按 16KB–64KB 动态分片并结合 `bufferedAmount` / `bufferedAmountLowThreshold` 背压控制实现大文件流式直传，文件数据全程不经服务器中转。
     *   **免配对自动发现与双栈兜底**：通过 Cloudflare Pages Function 绑定 SQLite 版 Durable Object（启用 WebSocket Hibernation API 与无唤醒心跳响应），按出口 IP 哈希（支持 IPv6 `/64` 前缀归一化）实现同局域网自动发现，并提供 4 位房间码与扫码进房兜底。
