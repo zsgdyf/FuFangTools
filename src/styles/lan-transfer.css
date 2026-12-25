@@ -790,6 +790,18 @@
   gap: 4px;
 }
 
+.diagnostic-line {
+  margin-top: 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: #fef2f2;
+  border: 1px dashed #fca5a5;
+  color: #7f1d1d;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  word-break: break-all;
+}
+
 /* 已接收文件历史 */
 .received-list {
   display: flex;

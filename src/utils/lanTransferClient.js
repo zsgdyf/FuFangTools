@@ -13,15 +13,16 @@
 const RTC_CONFIG = {
   iceServers: [
     { urls: 'stun:stun.cloudflare.com:3478' }
-  ]
+  ],
+  iceCandidatePoolSize: 2
 }
 
 /** 背压低水位阈值：缓冲区降到 256KB 以下触发 bufferedamountlow */
 const BUFFER_LOW_THRESHOLD = 256 * 1024
 /** 背压高水位阈值：缓冲区达到 1MB 时暂停写入，防止 SCTP 发送队列溢出 */
 const BUFFER_HIGH_WATER_MARK = 1024 * 1024
-/** 建连超时时间（毫秒） */
-const CONNECT_TIMEOUT_MS = 12000
+/** 建连超时时间（毫秒，兼顾移动端 Safari 唤醒与 ICE 协商耗时） */
+const CONNECT_TIMEOUT_MS = 15000
 /** WebSocket 心跳间隔（毫秒） */
 const HEARTBEAT_INTERVAL_MS = 25000
 /** 进度回调节流间隔（毫秒） */
@@ -309,15 +310,56 @@ function resolveChunkSize (pc) {
 }
 
 /**
- * 解析 ICE candidate 字符串中的候选类型（host / srflx / prflx / relay）
+ * 解析 ICE candidate 字符串中的候选类型与地址特征（便于直连失败时输出精确诊断）
+ *
+ * @param {string} candidateStr
+ * @returns {{ type: string | null, isMdns: boolean, ipFamily: 'ipv4' | 'ipv6' | 'mdns' | 'unknown' }}
+ */
+function inspectCandidate (candidateStr) {
+  if (!candidateStr) return { type: null, isMdns: false, ipFamily: 'unknown' }
+  const typeMatch = candidateStr.match(/\btyp\s+(host|srflx|prflx|relay)\b/i)
+  const type = typeMatch ? typeMatch[1].toLowerCase() : null
+  const parts = candidateStr.trim().split(/\s+/)
+  const addr = parts[4] || ''
+  const isMdns = addr.endsWith('.local')
+  let ipFamily = 'unknown'
+  if (isMdns) ipFamily = 'mdns'
+  else if (addr.includes(':')) ipFamily = 'ipv6'
+  else if (IPV4_REGEX.test(addr)) ipFamily = 'ipv4'
+  return { type, isMdns, ipFamily }
+}
+
+/**
+ * 格式化候选特征标签（如 host(mDNS)、host(IPv6)、srflx(IPv4)）
  *
  * @param {string} candidateStr
  * @returns {string | null}
  */
-function parseCandidateType (candidateStr) {
-  if (!candidateStr) return null
-  const match = candidateStr.match(/\btyp\s+(host|srflx|prflx|relay)\b/i)
-  return match ? match[1].toLowerCase() : null
+function formatCandidateTag (candidateStr) {
+  const info = inspectCandidate(candidateStr)
+  if (!info.type) return null
+  if (info.ipFamily === 'mdns') return `${info.type}(mDNS)`
+  if (info.ipFamily === 'ipv6') return `${info.type}(IPv6)`
+  if (info.ipFamily === 'ipv4') return `${info.type}(IPv4)`
+  return info.type
+}
+
+/**
+ * 显式将 RTCIceCandidate 序列化为纯对象，避免部分 Safari WebKit 版本直接序列化宿主对象异常
+ *
+ * @param {RTCIceCandidate} candidate
+ * @returns {object}
+ */
+function serializeIceCandidate (candidate) {
+  if (candidate && typeof candidate.toJSON === 'function') {
+    return candidate.toJSON()
+  }
+  return {
+    candidate: candidate?.candidate || '',
+    sdpMid: candidate?.sdpMid ?? null,
+    sdpMLineIndex: candidate?.sdpMLineIndex ?? null,
+    usernameFragment: candidate?.usernameFragment ?? null
+  }
 }
 
 /**
@@ -345,6 +387,8 @@ export class LanTransferClient {
 
     /** 当前活跃的点对点传输会话（发送或接收） */
     this.session = null
+    /** 兜底暂存比 offer 更早抵达的 ICE candidate（按 sessionId 索引） */
+    this.earlyIceBySession = new Map()
 
     // 监听移动端切回前台与网络恢复事件，第一时间刷新在线设备列表或恢复信令连接
     this.handleVisibilityChange = () => {
@@ -709,13 +753,20 @@ export class LanTransferClient {
         payload: {
           kind: 'offer',
           sessionId: session.batchId,
-          sdp: pc.localDescription
+          sdp: {
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp
+          }
         }
       })
 
       if (!sent) {
         throw new Error('信令发送失败，请检查网络连接')
       }
+
+      // 务必在 offer 发出后再刷新本端已收集到的早期 ICE candidate（避免局域网 host 候选先于 offer 抵达而被丢弃）
+      session.localDescriptionSent = true
+      this.flushLocalIceBuffer(session)
     } catch (err) {
       this.failSession(err.message || '发起直连失败', { code: 'OFFER_FAILED' })
     }
@@ -830,6 +881,9 @@ export class LanTransferClient {
       chunkSize: 32 * 1024,
       pc: null,
       dc: null,
+      localDescriptionSent: false,
+      remoteDescriptionReceived: false,
+      localIceBuffer: [],
       pendingIceCandidates: [],
       localCandidateTypes: new Set(),
       remoteCandidateTypes: new Set(),
@@ -857,13 +911,20 @@ export class LanTransferClient {
     const pc = new RTCPeerConnection(RTC_CONFIG)
     session.pc = pc
 
-    // 启动建连超时检测，超时后给出局域网直连排查指引
+    // 启动建连超时检测，超时后给出精确诊断与排查指引
     session.connectTimer = setTimeout(() => {
       if (this.session !== session || session.finished) return
       if (!session.dc || session.dc.readyState !== 'open') {
-        this.failSession('局域网直连超时（12 秒内未能建立 P2P 通道）', {
-          code: 'CONNECT_TIMEOUT',
+        const noRemoteAnswer = session.role === 'sender' && !session.remoteDescriptionReceived
+        const msg = noRemoteAnswer
+          ? `对方设备「${session.peerName}」未响应连接请求（可能已息屏、切到后台或离线，请唤醒对方页面并点刷新后重试）`
+          : `局域网直连超时（${Math.round(CONNECT_TIMEOUT_MS / 1000)} 秒内未能打通 P2P 通道）`
+
+        this.failSession(msg, {
+          code: noRemoteAnswer ? 'REMOTE_NO_ANSWER' : 'CONNECT_TIMEOUT',
+          remoteAnswered: session.remoteDescriptionReceived,
           iceState: pc.iceConnectionState,
+          gatheringState: pc.iceGatheringState,
           localCandidates: Array.from(session.localCandidateTypes),
           remoteCandidates: Array.from(session.remoteCandidateTypes)
         })
@@ -872,19 +933,25 @@ export class LanTransferClient {
 
     pc.onicecandidate = (event) => {
       if (this.session !== session || session.finished) return
-      if (event.candidate) {
-        const type = parseCandidateType(event.candidate.candidate)
-        if (type) session.localCandidateTypes.add(type)
+      if (event.candidate && event.candidate.candidate) {
+        const tag = formatCandidateTag(event.candidate.candidate)
+        if (tag) session.localCandidateTypes.add(tag)
 
-        this.sendSignaling({
-          type: 'signal',
-          to: session.peerId,
-          payload: {
-            kind: 'ice',
-            sessionId: session.batchId,
-            candidate: event.candidate
-          }
-        })
+        const serialized = serializeIceCandidate(event.candidate)
+        if (!session.localDescriptionSent) {
+          // 在 offer / answer 发出前先缓存在本地队列，确保信令顺序严格先 SDP 后 ICE
+          session.localIceBuffer.push(serialized)
+        } else {
+          this.sendSignaling({
+            type: 'signal',
+            to: session.peerId,
+            payload: {
+              kind: 'ice',
+              sessionId: session.batchId,
+              candidate: serialized
+            }
+          })
+        }
       }
     }
 
@@ -914,7 +981,9 @@ export class LanTransferClient {
       } else if (state === 'failed') {
         this.failSession('P2P 直连协商失败（未接入中转服务器，需双方内网可达）', {
           code: 'ICE_FAILED',
+          remoteAnswered: session.remoteDescriptionReceived,
           iceState: state,
+          gatheringState: pc.iceGatheringState,
           localCandidates: Array.from(session.localCandidateTypes),
           remoteCandidates: Array.from(session.remoteCandidateTypes)
         })
@@ -922,6 +991,25 @@ export class LanTransferClient {
     }
 
     return pc
+  }
+
+  /**
+   * 刷新在 offer / answer 发送前暂存的本端 ICE 候选
+   */
+  flushLocalIceBuffer (session) {
+    if (!session.localDescriptionSent || session.finished) return
+    const queued = session.localIceBuffer.splice(0)
+    for (const candidate of queued) {
+      this.sendSignaling({
+        type: 'signal',
+        to: session.peerId,
+        payload: {
+          kind: 'ice',
+          sessionId: session.batchId,
+          candidate
+        }
+      })
+    }
   }
 
   /**
@@ -951,6 +1039,19 @@ export class LanTransferClient {
         peerId: fromPeerId,
         peerName: fromName || '未知设备'
       })
+      session.remoteDescriptionReceived = true
+
+      // 合并可能因网络乱序早于 offer 抵达的 ICE 候选
+      const earlyCandidates = this.earlyIceBySession.get(session.batchId)
+      if (earlyCandidates && earlyCandidates.length > 0) {
+        for (const cand of earlyCandidates) {
+          const tag = formatCandidateTag(cand.candidate)
+          if (tag) session.remoteCandidateTypes.add(tag)
+          session.pendingIceCandidates.push(cand)
+        }
+        this.earlyIceBySession.delete(session.batchId)
+      }
+
       this.session = session
       this.emitSessionUpdate('connecting', `收到 ${session.peerName} 的传输请求，正在建立直连...`)
 
@@ -976,11 +1077,31 @@ export class LanTransferClient {
           payload: {
             kind: 'answer',
             sessionId: session.batchId,
-            sdp: pc.localDescription
+            sdp: {
+              type: pc.localDescription.type,
+              sdp: pc.localDescription.sdp
+            }
           }
         })
+
+        // answer 发出后再推送本端收集到的 ICE 候选
+        session.localDescriptionSent = true
+        this.flushLocalIceBuffer(session)
       } catch (err) {
         this.failSession(err.message || '响应直连请求失败', { code: 'ANSWER_FAILED' })
+      }
+      return
+    }
+
+    // 兜底：若 ice 先于 offer 到达且当前尚无对应会话，临时缓存 10 秒等待 offer
+    if (payload.kind === 'ice' && payload.candidate && payload.sessionId && (!this.session || this.session.finished)) {
+      const list = this.earlyIceBySession.get(payload.sessionId) || []
+      if (list.length < 32) {
+        list.push(payload.candidate)
+        this.earlyIceBySession.set(payload.sessionId, list)
+        setTimeout(() => {
+          this.earlyIceBySession.delete(payload.sessionId)
+        }, 10000)
       }
       return
     }
@@ -990,6 +1111,8 @@ export class LanTransferClient {
     if (payload.sessionId && payload.sessionId !== session.batchId) return
 
     if (payload.kind === 'answer' && session.role === 'sender') {
+      session.remoteDescriptionReceived = true
+      this.emitSessionUpdate('connecting', `已收到「${session.peerName}」应答，正在打通局域网直连...`)
       try {
         await session.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp))
         await this.flushPendingIceCandidates(session)
@@ -1000,8 +1123,8 @@ export class LanTransferClient {
     }
 
     if (payload.kind === 'ice' && payload.candidate) {
-      const type = parseCandidateType(payload.candidate.candidate)
-      if (type) session.remoteCandidateTypes.add(type)
+      const tag = formatCandidateTag(payload.candidate.candidate)
+      if (tag) session.remoteCandidateTypes.add(tag)
 
       if (session.pc && session.pc.remoteDescription) {
         try {

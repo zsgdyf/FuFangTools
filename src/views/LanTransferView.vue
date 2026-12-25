@@ -257,11 +257,22 @@
           <ShieldAlert :size="17" class="notice-icon" />
           <div>
             <strong>局域网直连失败？请依次排查：</strong>
+            <div v-if="diagnosticSummaryText" class="diagnostic-line">
+              {{ diagnosticSummaryText }}
+            </div>
             <ul class="troubleshoot-list">
-              <li>检查两台设备是否开启了 <strong>代理 / VPN / TUN 模式</strong>（代理接管流量常会阻断 WebRTC 内网直连，建议临时关闭或放行局域网网段）。</li>
-              <li>检查路由器是否开启了 <strong>AP 隔离（客户端隔离）</strong> 或是否连在 <strong>访客 Wi-Fi</strong>，两者都会禁止同网设备互通。</li>
-              <li>确认两台设备位于同一 Wi-Fi / 局域网，且电脑系统防火墙未拦截浏览器的 UDP 通信。</li>
-              <li>本工具不经过中转服务器（无 TURN），若跨网段或企业严格防火墙受限，内网直连将无法建立。</li>
+              <li v-if="session.diagnostics?.code === 'REMOTE_NO_ANSWER'">
+                <strong>对方未响应握手：</strong>手机 Safari 锁屏或切到后台会立刻冻结网页连接，请点亮对方屏幕停留在当前页面，并点击「刷新」后重试。
+              </li>
+              <li>
+                <strong>代理 TUN / Fake-IP 影响：</strong>即使代理规则放行了局域网 IP 段，<strong>TUN 虚拟网卡或 Fake-IP DNS 仍会拦截浏览器用于内网发现的 <code>*.local</code>（mDNS）解析与 STUN UDP</strong>，建议临时关闭 TUN 模式测试。
+              </li>
+              <li>
+                <strong>Windows 防火墙限制：</strong>请确认电脑当前 Wi-Fi 网络配置为「专用网络」，而非拦截入站 UDP 的「公用网络」。
+              </li>
+              <li>
+                <strong>路由器隔离限制：</strong>检查路由器是否开启了 <strong>AP 隔离（客户端隔离）</strong> 或连接了 <strong>访客 Wi-Fi</strong>（本工具不经 TURN 中转，需双方内网直通）。
+              </li>
             </ul>
           </div>
         </div>
@@ -554,6 +565,26 @@ const autoNetBadgeText = computed(() => {
   if (roomInfo.value.ipFamily === 'ipv4') return 'IPv4 识别'
   if (roomInfo.value.ipFamily === 'ipv6') return 'IPv6 /64 识别'
   return ''
+})
+
+/** 建连失败时的精简技术诊断摘要 */
+const diagnosticSummaryText = computed(() => {
+  const diag = session.value?.diagnostics
+  if (!diag || diag.skipTroubleshooting) return ''
+  const parts = []
+  if (typeof diag.remoteAnswered === 'boolean') {
+    parts.push(diag.remoteAnswered ? '已收到对端应答' : '未收到对端应答')
+  }
+  if (diag.iceState) {
+    parts.push(`ICE: ${diag.iceState}`)
+  }
+  if (Array.isArray(diag.localCandidates)) {
+    parts.push(`本端候选: ${diag.localCandidates.length > 0 ? diag.localCandidates.join(', ') : '无'}`)
+  }
+  if (Array.isArray(diag.remoteCandidates)) {
+    parts.push(`对端候选: ${diag.remoteCandidates.length > 0 ? diag.remoteCandidates.join(', ') : '无'}`)
+  }
+  return parts.join(' · ')
 })
 
 /** 信令连接状态文案 */
